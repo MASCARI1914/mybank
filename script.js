@@ -21,6 +21,7 @@ let analysisMode = 'cycle';
 // Τύπος γραφήματος: 'doughnut' (Πίτα) ή 'bar' (Ράβδος)
 let chartType = 'doughnut';
 let expensesChartInstance = null;
+let isCleaningHistory = false;
 
 /* ================= TOAST NOTIFICATION ================= */
 let toastTimeout;
@@ -153,6 +154,66 @@ async function handleLogout() {
   document.getElementById('appWrapper').style.display = 'none';
 }
 
+/* ================= AUTO-CLEANUP ON CYCLE / MONTH CHANGE ================= */
+async function cleanupExpiredTransactions(rawTxList) {
+  if (!currentUserId || isCleaningHistory || !Array.isArray(rawTxList) || rawTxList.length === 0) {
+    return rawTxList;
+  }
+
+  const now = new Date();
+  const activePeriod = analysisMode === 'month'
+    ? getActiveMonth(now)
+    : getActiveCycle(now, cycleStartDay);
+
+  const cutoffDate = activePeriod.start;
+  const expiredTx = rawTxList.filter(t => new Date(t.tx_datetime) < cutoffDate);
+
+  if (expiredTx.length === 0) {
+    return rawTxList;
+  }
+
+  isCleaningHistory = true;
+  try {
+    // Υπολογισμός καθαρού ποσού των παλιών κινήσεων ώστε να διατηρηθεί ακέραιο το συνολικό υπόλοιπο
+    let expiredNetDelta = 0;
+    expiredTx.forEach(t => {
+      const amt = parseFloat(t.amount || 0);
+      if (t.type === 'income') expiredNetDelta += amt;
+      else expiredNetDelta -= amt;
+    });
+
+    const updatedInitialBalance = parseFloat((initialBalance + expiredNetDelta).toFixed(2));
+    const expiredIds = expiredTx.map(t => t.id);
+
+    const { error: profError } = await supabaseClient
+      .from('profiles')
+      .update({ initial_balance: updatedInitialBalance })
+      .eq('id', currentUserId);
+
+    if (profError) {
+      console.error('Σφάλμα ενημέρωσης υπολοίπου κατά την εκκαθάριση:', profError);
+      return rawTxList;
+    }
+
+    const { error: delError } = await supabaseClient
+      .from('transactions')
+      .delete()
+      .eq('user_id', currentUserId)
+      .in('id', expiredIds);
+
+    if (delError) {
+      console.error('Σφάλμα διαγραφής παλιών συναλλαγών:', delError);
+      return rawTxList;
+    }
+
+    initialBalance = updatedInitialBalance;
+    showToast(`🧹 Νέα περίοδος! Διαγράφηκαν ${expiredTx.length} παλιές κινήσεις.`);
+    return rawTxList.filter(t => new Date(t.tx_datetime) >= cutoffDate);
+  } finally {
+    isCleaningHistory = false;
+  }
+}
+
 /* ================= DATA MANAGEMENT ================= */
 async function loadUserData() {
   if (!currentUserId) return;
@@ -178,7 +239,8 @@ async function loadUserData() {
     .order('tx_datetime', { ascending: false });
 
   if (txData) {
-    transactions = txData.map(t => ({
+    const cleanTxData = await cleanupExpiredTransactions(txData);
+    transactions = cleanTxData.map(t => ({
       id: t.id,
       type: t.type,
       amount: parseFloat(t.amount),
@@ -347,7 +409,7 @@ async function confirmCycleSelection() {
   cycleStartDay = tempSelectedCycleDay;
   closeModal('cycleCalendarModal');
   showToast(`✅ Ο κύκλος ξεκινάει πλέον κάθε ${cycleStartDay} του μήνα!`);
-  renderApp();
+  await loadUserData();
 }
 
 function handleCycleTitleClick() {
@@ -408,7 +470,7 @@ async function deleteTx(id) {
 }
 
 /* ================= VIEW MODE & CHART TOGGLES ================= */
-function setViewMode(mode) {
+async function setViewMode(mode) {
   analysisMode = mode;
   document.getElementById('viewModeCycle').className = `view-btn ${mode === 'cycle' ? 'active' : ''}`;
   document.getElementById('viewModeMonth').className = `view-btn ${mode === 'month' ? 'active' : ''}`;
@@ -418,7 +480,7 @@ function setViewMode(mode) {
     cBtn.style.display = mode === 'cycle' ? 'inline-flex' : 'none';
   }
 
-  renderApp();
+  await loadUserData();
 }
 
 function setChartType(type) {
@@ -526,7 +588,7 @@ function getActiveMonth(now = new Date()) {
 function renderApp() {
   if (!currentUserId) return;
 
-  // 1. Υπολογισμός συνολικού διαθέσιμου υπολοίπου (Περιλαμβάνει ΟΛΕΣ τις συναλλαγές, ακόμα και τις εξαιρεμένες από τον κύκλο)
+  // 1. Υπολογισμός συνολικού διαθέσιμου υπολοίπου
   let total = initialBalance;
   transactions.forEach(t => {
     if (t.type === 'income') total += t.amount;
@@ -672,7 +734,6 @@ function renderChart() {
   const catTotals = {};
   transactions.forEach(t => {
     const tDate = new Date(t.date);
-    // Εξαιρούμε από το γράφημα του κύκλου/μήνα όσα έξοδα έχουν σημειωθεί εκτός ορίου
     if (t.type === 'expense' && !t.excludeFromCycle && tDate >= period.start && tDate <= period.end) {
       catTotals[t.category] = (catTotals[t.category] || 0) + t.amount;
     }
@@ -712,6 +773,7 @@ function renderChart() {
   }
 
   const ctx = canvas.getContext('2d');
+  const isMobile = window.innerWidth <= 680;
 
   if (chartType === 'doughnut') {
     expensesChartInstance = new Chart(ctx, {
@@ -731,7 +793,7 @@ function renderChart() {
         maintainAspectRatio: false,
         plugins: {
           legend: {
-            position: 'right',
+            position: isMobile ? 'bottom' : 'right',
             labels: {
               color: '#ffffff',
               boxWidth: 12,
