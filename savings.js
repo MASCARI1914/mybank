@@ -719,6 +719,7 @@ function renderSavingsChart() {
   }
 
   const ctx = canvas.getContext('2d');
+  const isMobile = window.innerWidth <= 680;
 
   if (chartMode === 'pots') {
     if (savingsGoals.length === 0) {
@@ -749,7 +750,10 @@ function renderSavingsChart() {
         responsive: true,
         maintainAspectRatio: false,
         plugins: {
-          legend: { position: 'right', labels: { color: '#fff', font: { size: 11 } } }
+          legend: {
+            position: isMobile ? 'bottom' : 'right',
+            labels: { color: '#fff', font: { size: 11 } }
+          }
         },
         cutout: '62%'
       }
